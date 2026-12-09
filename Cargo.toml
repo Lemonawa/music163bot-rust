@@ -72,8 +72,8 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Memory allocator with better memory return behavior
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7" }
-tikv-jemalloc-sys = { version = "0.7" }
+tikv-jemallocator = { version = "0.8" }
+tikv-jemalloc-sys = { version = "0.8" }
 
 [profile.release]
 # Optimization level: 3 = max speed (benefits TLS, memcpy, serde hot paths)
