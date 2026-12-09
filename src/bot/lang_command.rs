@@ -8,10 +8,8 @@ use crate::telegram::{
     ReplyParameters, ResponseResult,
 };
 use crate::telegram::{Chat, User};
-use std::collections::HashMap;
+use dashmap::DashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 pub(super) fn locales() -> &'static [&'static str] {
     crate::i18n::available_locales()
@@ -51,66 +49,20 @@ pub(super) async fn resolve_inline_language_for(state: &BotState, from: &User) -
     .0
 }
 
-const LANGUAGE_CACHE_SHARDS: usize = 64;
-const LANGUAGE_CACHE_CAPACITY: usize = 4096 / LANGUAGE_CACHE_SHARDS;
-const LANGUAGE_CACHE_TTL: Duration = Duration::from_secs(300);
-
-/// Positive and negative lookups share a bounded cache. The lock also orders
-/// database reads and writes so an old lookup cannot overwrite a new setting.
-type LanguageEntries = HashMap<i64, (Instant, Option<String>)>;
-
-pub(super) struct ChatLanguageCache {
-    shards: [Mutex<LanguageEntries>; LANGUAGE_CACHE_SHARDS],
-}
-
-impl Default for ChatLanguageCache {
-    fn default() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-        }
-    }
-}
-
-impl ChatLanguageCache {
-    pub(super) fn entries(&self, key: i64) -> &Mutex<LanguageEntries> {
-        &self.shards[key.unsigned_abs() as usize % LANGUAGE_CACHE_SHARDS]
-    }
-}
-
-fn cache_override(
-    entries: &mut HashMap<i64, (Instant, Option<String>)>,
-    key: i64,
-    value: Option<String>,
-) {
-    if entries.len() >= LANGUAGE_CACHE_CAPACITY && !entries.contains_key(&key) {
-        entries.retain(|_, (at, _)| at.elapsed() < LANGUAGE_CACHE_TTL);
-        if entries.len() >= LANGUAGE_CACHE_CAPACITY
-            && let Some(key) = entries.keys().next().copied()
-        {
-            entries.remove(&key);
-        }
-    }
-    entries.insert(key, (Instant::now(), value));
-}
-
 async fn cached_override(
     database: &Database,
-    cache: &ChatLanguageCache,
+    chat_languages: &DashMap<i64, Option<String>>,
     key: i64,
 ) -> Option<String> {
-    let mut entries = cache.entries(key).lock().await;
-    if let Some((at, value)) = entries.get(&key)
-        && at.elapsed() < LANGUAGE_CACHE_TTL
-    {
-        return value.clone();
+    if let Some(entry) = chat_languages.get(&key) {
+        return entry.value().clone();
     }
     match database.get_chat_language(key).await {
         Ok(value) => {
-            cache_override(&mut entries, key, value.clone());
+            chat_languages.insert(key, value.clone());
             value
         }
         Err(error) => {
-            // An unavailable database is not evidence that the chat uses Auto.
             tracing::warn!("Failed to read chat language: {}", error);
             None
         }
@@ -118,18 +70,18 @@ async fn cached_override(
 }
 
 async fn set_override(state: &BotState, chat_id: i64, locale: &str) {
-    let mut entries = state.chat_languages.entries(chat_id).lock().await;
-    match state.database.set_chat_language(chat_id, locale).await {
-        Ok(()) => cache_override(&mut entries, chat_id, Some(locale.to_string())),
-        Err(error) => tracing::warn!("Failed to persist chat language for {chat_id}: {}", error),
+    state
+        .chat_languages
+        .insert(chat_id, Some(locale.to_string()));
+    if let Err(error) = state.database.set_chat_language(chat_id, locale).await {
+        tracing::warn!("Failed to persist chat language for {chat_id}: {}", error);
     }
 }
 
 async fn clear_override(state: &BotState, chat_id: i64) {
-    let mut entries = state.chat_languages.entries(chat_id).lock().await;
-    match state.database.clear_chat_language(chat_id).await {
-        Ok(()) => cache_override(&mut entries, chat_id, None),
-        Err(error) => tracing::warn!("Failed to clear chat language: {}", error),
+    state.chat_languages.insert(chat_id, None);
+    if let Err(error) = state.database.clear_chat_language(chat_id).await {
+        tracing::warn!("Failed to clear chat language: {}", error);
     }
 }
 
@@ -397,31 +349,4 @@ pub(super) async fn handle_lang_callback(
         ))
         .await?;
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn positive_and_negative_language_entries_share_a_bounded_cache() {
-        let cache = ChatLanguageCache::default();
-        for key in 0..10000 {
-            let mut entries = cache.entries(key).lock().await;
-            cache_override(
-                &mut entries,
-                key,
-                if key % 2 == 0 {
-                    Some("en".into())
-                } else {
-                    None
-                },
-            );
-        }
-        let mut count = 0;
-        for shard in &cache.shards {
-            count += shard.lock().await.len();
-        }
-        assert_eq!(count, LANGUAGE_CACHE_CAPACITY * LANGUAGE_CACHE_SHARDS);
-    }
 }

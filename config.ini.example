@@ -58,9 +58,7 @@ cover_mode = thumbnail
 memory_threshold = 100
 
 # Memory safety buffer (MB); ensures enough free system memory
-# Memory/Hybrid reserve 3x file size + 20 MB per active audio buffer for tagging/upload.
-# Reservations share a process-wide budget; available memory also respects cgroup limits.
-# If remaining budget cannot preserve this safety buffer, the download uses disk.
+# System available memory must exceed (file size + this buffer) to use memory mode
 memory_buffer = 100
 
 # Maximum file size for memory mode (MB)

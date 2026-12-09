@@ -199,7 +199,6 @@ async fn singleflight_claim_helper_waits_for_existing_leader() {
 #[tokio::test]
 async fn tagging_wrapper_returns_buffer_for_mp3_without_artwork() {
     let buffer = crate::audio_buffer::AudioBuffer::Memory {
-        reservation: None,
         data: vec![1, 2, 3],
         filename: "sample.mp3".to_string(),
     };
@@ -227,7 +226,6 @@ async fn tagging_wrapper_returns_buffer_for_mp3_without_artwork() {
 #[tokio::test]
 async fn tagging_wrapper_adds_mp3_id3_header() {
     let buffer = crate::audio_buffer::AudioBuffer::Memory {
-        reservation: None,
         data: vec![0xFF, 0xFB, 0x90, 0x64],
         filename: "sample.mp3".to_string(),
     };

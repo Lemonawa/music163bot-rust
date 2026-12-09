@@ -9,10 +9,7 @@ use super::collection_flow::cover_download_failure_notice;
 #[cfg(test)]
 use super::core_flow::rate_limit_retry_delay_secs;
 #[cfg(test)]
-use super::download_flow::{
-    PostUploadDbAction, classify_post_upload_db_result, max_download_size_bytes,
-    resolve_cover_policy, should_download_cover,
-};
+use super::download_flow::{max_download_size_bytes, resolve_cover_policy, should_download_cover};
 #[cfg(test)]
 use super::entry::{
     StatusTextParams, build_status_text, format_speed_line, format_uptime, percentile_95,

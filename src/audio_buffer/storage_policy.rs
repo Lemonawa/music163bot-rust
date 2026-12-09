@@ -3,18 +3,20 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant as StdInstant;
 
 use anyhow::{Context, Result};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use sysinfo::System;
 use tokio::fs::File;
 use uuid::Uuid;
 
-use super::{AudioBuffer, MemoryReservation};
+use super::AudioBuffer;
 use crate::config::{Config, StorageMode};
 
 /// Cached System instance with last-refresh timestamp for throttling.
-static SYSTEM: LazyLock<Mutex<(Option<System>, StdInstant, u64)>> = LazyLock::new(|| {
-    let mut system = System::new().ok();
-    let available = system.as_mut().map_or(0, sample_available_memory);
-    Mutex::new((system, StdInstant::now(), available))
+static SYSTEM: LazyLock<Mutex<(Option<System>, StdInstant)>> = LazyLock::new(|| {
+    let mut sys = System::new().ok();
+    if let Some(sys) = sys.as_mut() {
+        sys.refresh_memory();
+    }
+    Mutex::new((sys, StdInstant::now()))
 });
 
 /// Minimum interval between memory refreshes (500ms).
@@ -31,21 +33,8 @@ impl AudioBuffer {
         filename: String,
         cache_dir: &str,
     ) -> Result<Self> {
-        let reservation = if Self::should_use_memory(config, content_length) {
-            MemoryReservation::try_acquire(
-                content_length,
-                Self::available_memory_bytes(),
-                config.storage.memory_buffer_mb.saturating_mul(1024 * 1024),
-            )
-        } else {
-            None
-        };
-        if let Some(reservation) = reservation {
-            let capacity = if content_length > 0 {
-                usize::try_from(content_length).unwrap_or(usize::MAX)
-            } else {
-                10 * 1024 * 1024
-            };
+        if Self::should_use_memory(config, content_length) {
+            let capacity = usize::try_from(content_length).unwrap_or(usize::MAX);
 
             tracing::debug!(
                 "AudioBuffer: using memory mode (capacity: {} bytes)",
@@ -55,7 +44,6 @@ impl AudioBuffer {
             Ok(Self::Memory {
                 data: Vec::with_capacity(capacity),
                 filename,
-                reservation: Some(reservation),
             })
         } else {
             // The display name (sent to Telegram) intentionally omits the music_id, so two
@@ -108,79 +96,49 @@ impl AudioBuffer {
         })
     }
 
-    /// File limits use bytes so fractional MiB cannot slip over the configured cap.
+    /// Determine if memory mode should be used based on configuration and system memory.
     fn should_use_memory(config: &Config, content_length: u64) -> bool {
-        content_length > 0
-            && content_length
-                <= config
-                    .storage
-                    .memory_max_file_mb
-                    .saturating_mul(1024 * 1024)
-            && match config.storage.storage_mode {
-                StorageMode::Disk => false,
-                StorageMode::Memory => true,
-                StorageMode::Hybrid => {
-                    content_length
-                        <= config
-                            .storage
-                            .memory_threshold_mb
-                            .saturating_mul(1024 * 1024)
-                }
+        if config.storage.storage_mode == StorageMode::Disk || content_length == 0 {
+            return false;
+        }
+
+        let max_bytes = config
+            .storage
+            .memory_max_file_mb
+            .saturating_mul(1024 * 1024);
+        if content_length > max_bytes {
+            return false;
+        }
+
+        if config.storage.storage_mode == StorageMode::Hybrid {
+            let threshold_bytes = config
+                .storage
+                .memory_threshold_mb
+                .saturating_mul(1024 * 1024);
+            if content_length > threshold_bytes {
+                return false;
             }
+        }
+
+        let file_size_mb = content_length.div_ceil(1024 * 1024);
+        let available_mb = Self::get_available_memory_mb();
+        let required_mb = file_size_mb.saturating_add(config.storage.memory_buffer_mb);
+        available_mb >= required_mb
     }
 
+    /// Get available system memory in MB (throttled to avoid frequent syscalls).
     pub fn get_available_memory_mb() -> u64 {
-        Self::available_memory_bytes() / (1024 * 1024)
-    }
-
-    fn available_memory_bytes() -> u64 {
         let Ok(mut guard) = SYSTEM.lock() else {
             return 0;
         };
-        let (system, last_refresh, available) = &mut *guard;
+        let (system, last_refresh) = &mut *guard;
+        let Some(sys) = system.as_mut() else {
+            return 0;
+        };
         if last_refresh.elapsed() >= MEMORY_REFRESH_INTERVAL {
-            if system.is_none() {
-                *system = System::new().ok();
-            }
-            *available = system.as_mut().map_or(0, sample_available_memory);
+            sys.refresh_memory();
             *last_refresh = StdInstant::now();
         }
-        *available
-    }
-}
-
-fn sample_available_memory(system: &mut System) -> u64 {
-    system.refresh_memory();
-    let process_limits = get_current_pid().ok().and_then(|pid| {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            false,
-            ProcessRefreshKind::nothing(),
-        );
-        system
-            .process(pid)
-            .and_then(|process| process.cgroup_limits())
-    });
-    let limits = process_limits.or_else(|| system.cgroup_limits());
-    effective_available_memory(
-        system.available_memory(),
-        limits.map(|limits| limits.free_memory),
-    )
-}
-
-fn effective_available_memory(host: u64, cgroup: Option<u64>) -> u64 {
-    cgroup.map_or(host, |free| free.min(host))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn container_memory_is_bounded_by_both_host_and_cgroup() {
-        assert_eq!(effective_available_memory(8192, Some(128)), 128);
-        assert_eq!(effective_available_memory(64, Some(128)), 64);
-        assert_eq!(effective_available_memory(8192, Some(0)), 0);
-        assert_eq!(effective_available_memory(8192, None), 8192);
+        sys.available_memory() / (1024 * 1024)
     }
 }

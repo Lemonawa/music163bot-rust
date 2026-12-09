@@ -30,9 +30,9 @@ pub(super) struct BotState {
     pub runtime_metrics: RuntimeMetrics,
     pub is_official_api: bool,
     pub clearallcache_confirms: Arc<DashMap<(i64, ChatId), std::time::Instant>>,
-    /// Bounded, expiring positive/negative Language Override cache backed by
+    /// Per-chat Language Override cache (`chat_id` -> `Option<locale>`), backed by
     /// the `chat_settings` table. See ADR-0001.
-    pub chat_languages: Arc<super::lang_command::ChatLanguageCache>,
+    pub chat_languages: Arc<DashMap<i64, Option<String>>>,
 }
 
 #[derive(Debug)]

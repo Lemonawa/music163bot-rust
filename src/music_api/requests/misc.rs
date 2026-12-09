@@ -1,4 +1,3 @@
-use futures_util::StreamExt;
 use serde::Serialize;
 
 use super::super::{
@@ -217,7 +216,6 @@ impl MusicApi {
                 result
             },
             |elapsed| BotError::MusicApi(format!("Album art download timed out after {elapsed:?}")),
-            |error| !matches!(error, BotError::AlbumArtTooLarge(_)),
         )
         .await
     }
@@ -236,13 +234,20 @@ impl MusicApi {
         }
 
         const MAX_ART_BYTES: usize = 10 * 1024 * 1024;
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_ART_BYTES as u64)
+        if let Some(len) = response.content_length()
+            && len > MAX_ART_BYTES as u64
         {
-            return Err(BotError::AlbumArtTooLarge(MAX_ART_BYTES));
+            return Err(BotError::MusicApi(format!(
+                "Album art too large: {len} bytes"
+            )));
         }
-        let bytes = read_album_art_stream(response.bytes_stream(), MAX_ART_BYTES).await?;
+        let bytes = response.bytes().await?;
+        if bytes.len() > MAX_ART_BYTES {
+            return Err(BotError::MusicApi(format!(
+                "Album art too large: {} bytes",
+                bytes.len()
+            )));
+        }
 
         if resize {
             // Process image in spawn_blocking to avoid blocking async runtime
@@ -254,7 +259,7 @@ impl MusicApi {
                     })??;
             Ok(processed)
         } else {
-            Ok(bytes)
+            Ok(bytes.to_vec())
         }
     }
 
@@ -262,106 +267,5 @@ impl MusicApi {
         let request = self.client.get(url);
         let request = self.apply_music_u_cookie(request);
         Self::apply_audio_download_headers(request)
-    }
-}
-
-async fn read_album_art_stream<S>(mut stream: S, limit: usize) -> Result<Vec<u8>>
-where
-    S: futures_util::Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Unpin,
-{
-    let mut data = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if chunk.len() > limit.saturating_sub(data.len()) {
-            return Err(BotError::AlbumArtTooLarge(limit));
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn album_art_stops_polling_at_size_limit() {
-        let chunks = [
-            bytes::Bytes::from_static(b"1234"),
-            bytes::Bytes::from_static(b"5678"),
-        ];
-        let polls = std::sync::atomic::AtomicUsize::new(0);
-        let stream = futures_util::stream::iter(chunks.into_iter().map(Ok))
-            .chain(futures_util::stream::pending())
-            .inspect(|_| {
-                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            });
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            read_album_art_stream(stream, 5),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(matches!(error, BotError::AlbumArtTooLarge(5)));
-        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn album_art_accepts_exact_size_limit() {
-        let stream = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"12345"))]);
-        assert_eq!(read_album_art_stream(stream, 5).await.unwrap(), b"12345");
-    }
-    #[tokio::test]
-    async fn chunked_album_art_exceeding_limit_is_not_retried() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&requests);
-        let server = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                observed.fetch_add(1, Ordering::Relaxed);
-                let mut request = [0; 4096];
-                if socket.read(&mut request).await.is_err() {
-                    continue;
-                }
-                if socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.is_err() { continue; }
-                let chunk = vec![b'a'; 64 * 1024];
-                for _ in 0..200 {
-                    if socket.write_all(b"10000\r\n").await.is_err()
-                        || socket.write_all(&chunk).await.is_err()
-                        || socket.write_all(b"\r\n").await.is_err()
-                    {
-                        break;
-                    }
-                }
-                let _ = socket.write_all(b"0\r\n\r\n").await;
-            }
-        });
-        let mut api = MusicApi::new(None, "http://127.0.0.1:1".into());
-        api.client = reqwest::Client::builder()
-            .no_proxy()
-            .resolve("p1.music.126.net", address)
-            .build()
-            .unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            api.download_album_art_data(
-                &format!("http://p1.music.126.net:{}/cover", address.port()),
-                false,
-            ),
-        )
-        .await;
-        server.abort();
-        assert!(matches!(
-            result.unwrap(),
-            Err(BotError::AlbumArtTooLarge(_))
-        ));
-        assert_eq!(requests.load(Ordering::Relaxed), 1);
     }
 }

@@ -154,13 +154,7 @@ async fn resolve_message_uses_db_override_and_caches_it() {
     let lang = super::resolve_chat_language_for(&state, &msg).await;
     assert_eq!(lang.code(), "en");
     assert_eq!(
-        state
-            .chat_languages
-            .entries(777)
-            .lock()
-            .await
-            .get(&777)
-            .map(|(_, value)| value.clone()),
+        state.chat_languages.get(&777).map(|e| e.value().clone()),
         Some(Some("en".to_string()))
     );
 
@@ -188,32 +182,9 @@ async fn resolve_inline_prefers_override_then_detects_then_defaults() {
 
     // Without an override, the Telegram language_code applies.
     state.database.clear_chat_language(888).await.unwrap();
-    state.chat_languages.entries(888).lock().await.remove(&888);
+    state.chat_languages.remove(&888);
     let lang = super::resolve_inline_language_for(&state, &user).await;
     assert_eq!(lang.code(), "zh");
-}
-
-#[tokio::test]
-async fn auto_lookup_is_cached_and_expires() {
-    let state = test_bot_state("lang_negative").await;
-    let msg = test_message(999, "group");
-    assert_eq!(
-        super::resolve_chat_language_for(&state, &msg).await.code(),
-        "zh"
-    );
-    state.database.set_chat_language(999, "en").await.unwrap();
-    assert_eq!(
-        super::resolve_chat_language_for(&state, &msg).await.code(),
-        "zh"
-    );
-    {
-        let mut entries = state.chat_languages.entries(999).lock().await;
-        entries.get_mut(&999).unwrap().0 -= std::time::Duration::from_secs(301);
-    }
-    assert_eq!(
-        super::resolve_chat_language_for(&state, &msg).await.code(),
-        "en"
-    );
 }
 
 #[tokio::test]
@@ -231,14 +202,7 @@ async fn a_failed_language_lookup_does_not_poison_the_negative_cache() {
         super::resolve_chat_language_for(&state, &msg).await.code(),
         "zh"
     );
-    assert!(
-        !state
-            .chat_languages
-            .entries(1000)
-            .lock()
-            .await
-            .contains_key(&1000)
-    );
+    assert!(!state.chat_languages.contains_key(&1000));
     sqlx::query("CREATE TABLE chat_settings (chat_id INTEGER PRIMARY KEY, language TEXT NOT NULL)")
         .execute(&pool)
         .await

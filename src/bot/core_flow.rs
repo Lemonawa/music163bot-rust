@@ -18,7 +18,7 @@ use crate::music_api::ProgramMainTrack;
 use crate::music_api::format_artists;
 use crate::telegram::TelegramBot as Bot;
 use crate::telegram::{FileId, InputFile, Message, ReplyParameters, ResponseResult};
-use crate::utils::{extract_retry_after_seconds, u64_to_i64_saturating};
+use crate::utils::u64_to_i64_saturating;
 use std::sync::Arc;
 
 pub(super) async fn try_send_cached_song(
@@ -560,7 +560,7 @@ async fn download_and_report<F: std::future::Future<Output = ()>>(
             let sanitized = sanitized_error_chain(&e);
 
             tracing::warn!("Failed to process music {}: {}", ctx.music_id, sanitized);
-            if extract_retry_after_seconds(&sanitized).is_some() {
+            if e.is_rate_limit() {
                 delete_status_message_resilient(
                     ctx.download.bot,
                     ctx.download.msg.chat.id,
