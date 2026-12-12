@@ -312,7 +312,7 @@ impl Default for Config {
 pub const MIN_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 impl Config {
-    /// Message-task semaphore size derived from download concurrency.
+    /// Maximum number of active update handlers, including callbacks and inline queries.
     #[must_use]
     pub fn message_task_limit(&self) -> usize {
         (self.transfer.max_concurrent_downloads as usize)

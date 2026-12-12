@@ -1,4 +1,11 @@
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use super::about::handle_about_command;
 use super::commands::{handle_music_url, handle_search_command};
@@ -29,11 +36,6 @@ use crate::music_api::MusicApi;
 use crate::telegram::TelegramBot as Bot;
 use crate::telegram::{Message, ParseMode, ReplyParameters, ResponseResult, Update};
 use crate::utils::{build_http_client, ensure_dir, sanitize_sensitive_text};
-use dashmap::DashMap;
-use std::collections::VecDeque;
-use std::sync::Arc;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
-use tokio::sync::Mutex;
 
 pub(super) fn percentile_95(samples: &VecDeque<f64>) -> f64 {
     let mut values: Vec<f64> = samples.iter().copied().collect();
@@ -206,7 +208,6 @@ pub(super) async fn run(config: Config) -> Result<()> {
     tracing::info!("Bot @{} started successfully!", bot_username);
 
     let max_concurrent_downloads = config.transfer.max_concurrent_downloads;
-    let message_limit = config.message_task_limit();
     let upload_limit = config.upload_task_limit();
     let is_official_api = is_official_telegram_api(bot.api_url());
 
@@ -219,7 +220,6 @@ pub(super) async fn run(config: Config) -> Result<()> {
             max_concurrent_downloads as usize,
         )),
         upload_semaphore: Arc::new(tokio::sync::Semaphore::new(upload_limit)),
-        message_task_semaphore: Arc::new(tokio::sync::Semaphore::new(message_limit)),
         maintenance_tx,
         bot_username,
         upload_client_state: Arc::new(Mutex::new(UploadClientState {
@@ -253,31 +253,58 @@ pub(super) async fn run(config: Config) -> Result<()> {
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
 
-    loop {
+    let mut tasks = JoinSet::new();
+    'polling: loop {
         tokio::select! {
-            _ = &mut shutdown => {
-                tracing::info!("Received shutdown signal, stopping...");
-                break;
-            }
+            biased;
+            _ = &mut shutdown => break,
             updates = crate::telegram::poll_once(&bot, &mut offset) => {
                 for update in updates {
-                    if let Some(ref msg) = update.message
-                        && msg
-                            .text
-                            .as_deref()
-                            .is_none_or(|text| !should_spawn_message_task(text))
-                    {
-                        continue;
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break 'polling,
+                        () = spawn_update(&mut tasks, &bot, update, &bot_state) => {}
                     }
-                    let bot = bot.clone();
-                    let state = Arc::clone(&bot_state);
-                    tokio::spawn(dispatch_update(bot, update, state));
                 }
             }
         }
     }
 
+    tracing::info!("Received shutdown signal, finishing pending updates");
+    drain_updates(tasks, Duration::from_secs(30)).await;
     Ok(())
+}
+
+async fn spawn_update(tasks: &mut JoinSet<()>, bot: &Bot, update: Update, state: &Arc<BotState>) {
+    if let Some(msg) = &update.message
+        && msg
+            .text
+            .as_deref()
+            .is_none_or(|text| !should_spawn_message_task(text))
+    {
+        return;
+    }
+    // Keep waiting updates in the current polling batch, including callbacks and inline queries.
+    if tasks.len() >= state.config.message_task_limit()
+        && let Some(Err(error)) = tasks.join_next().await
+    {
+        tracing::warn!("Update task failed: {error}");
+    }
+    tasks.spawn(dispatch_update(bot.clone(), update, Arc::clone(state)));
+}
+
+async fn drain_updates(mut tasks: JoinSet<()>, grace: Duration) {
+    let drain = async {
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                tracing::warn!("Update task failed during shutdown: {error}");
+            }
+        }
+    };
+    if tokio::time::timeout(grace, drain).await.is_err() {
+        tracing::warn!("Shutdown timed out, cancelling remaining updates");
+        tasks.shutdown().await;
+    }
 }
 
 async fn create_bot_client(config: &Config) -> Result<Bot> {
@@ -378,12 +405,6 @@ pub(super) async fn handle_message(
     state: Arc<BotState>,
 ) -> ResponseResult<()> {
     if let Some(text) = &msg.text {
-        if !should_spawn_message_task(text) {
-            return Ok(());
-        }
-        let Ok(_permit) = state.message_task_semaphore.acquire().await else {
-            return Ok(());
-        };
         match classify_message_task(text) {
             Some(MessageTaskRoute::Command) => handle_command(&bot, &msg, &state, text).await?,
             Some(MessageTaskRoute::MusicLink) => handle_music_url(&bot, &msg, &state, text).await?,
@@ -489,4 +510,67 @@ pub(super) async fn handle_start_command(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn all_update_kinds_wait_for_capacity_before_spawning() {
+        let state = crate::bot::tests::lang_ui::test_bot_state("admission").await;
+        let bot = Bot::new("unused");
+        let limit = state.config.message_task_limit();
+        let mut tasks = JoinSet::new();
+        let (release, held) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move { held.await.unwrap() });
+        for _ in 1..limit {
+            tasks.spawn(std::future::pending());
+        }
+        for payload in [
+            serde_json::json!({"update_id":1,"message":{"message_id":1,"chat":{"id":1,"type":"private"},"text":"/music 1"}}),
+            serde_json::json!({"update_id":2,"callback_query":{"id":"cb","from":{"id":1},"data":"music 1"}}),
+            serde_json::json!({"update_id":3,"inline_query":{"id":"inline","from":{"id":1},"query":"search track"}}),
+        ] {
+            let update = serde_json::from_value(payload).unwrap();
+            let mut admission = Box::pin(spawn_update(&mut tasks, &bot, update, &state));
+            assert!(futures_util::poll!(&mut admission).is_pending());
+        }
+        assert_eq!(tasks.len(), limit);
+
+        // Irrelevant messages can be discarded even when all slots are busy.
+        let ignored = serde_json::from_value(serde_json::json!({
+            "update_id":4,"message":{"message_id":2,"chat":{"id":1,"type":"private"},"text":"hello"}
+        }))
+        .unwrap();
+        let mut admission = Box::pin(spawn_update(&mut tasks, &bot, ignored, &state));
+        assert!(futures_util::poll!(&mut admission).is_ready());
+        drop(admission);
+        release.send(()).unwrap();
+        let update = serde_json::from_value(serde_json::json!({"update_id":5})).unwrap();
+        spawn_update(&mut tasks, &bot, update, &state).await;
+        assert_eq!(tasks.len(), limit);
+        tasks.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_admitted_work_and_cancels_stalled_tasks_at_deadline() {
+        let mut tasks = JoinSet::new();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            held.await.unwrap();
+            done.send(()).unwrap();
+        });
+        let mut shutdown = Box::pin(drain_updates(tasks, Duration::from_secs(5)));
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        release.send(()).unwrap();
+        shutdown.await;
+        finished.await.unwrap();
+
+        let mut tasks = JoinSet::new();
+        let stalled = tasks.spawn(std::future::pending());
+        drain_updates(tasks, Duration::ZERO).await;
+        assert!(stalled.is_finished());
+    }
 }

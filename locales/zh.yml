@@ -107,7 +107,7 @@ status_label_upload: "上传"
 # --- caption & keyboard ---
 caption: "「%{title}」- %{artists}\n专辑: %{album}\n#网易云音乐 #%{ext} %{size_mb}MB %{kbps}kbps\nvia @%{bot_username}"
 share_button: "分享给朋友"
-cover_failure_notice: "⚠️ 封面下载连续失败 %{attempts} 次，已发送无封面版本"
+cover_failure_notice: "⚠️ 封面下载失败（最多尝试 %{attempts} 次），已发送无封面版本"
 
 # --- start & help ---
 start_welcome: "👋 欢迎使用网易云音乐机器人 <b>@%{bot_username}</b>\n\n我可以帮你解析网易云音乐链接、搜索音乐、获取歌词。\n\n<b>主要功能：</b>\n• 直接发送网易云音乐链接进行解析\n• 使用 <code>/search &lt;关键词&gt;</code> 搜索音乐\n• 在任何聊天中使用 <code>@%{bot_username} &lt;关键词&gt;</code> 进行 Inline 搜索\n• 使用 <code>/lyric &lt;关键词或ID&gt;</code> 获取歌词\n\n<b>开源地址：</b> <a href=\"https://github.com/Lemonawa/music163bot-rust\">Lemonawa/music163bot-rust</a>"
@@ -118,6 +118,7 @@ about_body: "🎵 Music163bot-Rust v%{version} (%{commit})\n\n网易云音乐 Te
 lang_select: "🌐 请选择语言 / Select language:"
 lang_set: "✅ 语言已设置为 %{lang}"
 lang_auto: "🔄 已恢复自动检测语言"
+lang_save_failed: "❌ 无法保存语言设置，请稍后重试"
 lang_admin_only: "❌ 此命令仅限群管理员使用"
 lang_admin_check_failed: "❌ 无法验证权限，请稍后重试"
 lang_unknown: "❌ 无效的语言代码，可用: %{locales}"

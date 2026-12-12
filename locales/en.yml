@@ -107,7 +107,7 @@ status_label_upload: "Upload"
 # --- caption & keyboard ---
 caption: "「%{title}」- %{artists}\nAlbum: %{album}\n#NetEaseMusic #%{ext} %{size_mb}MB %{kbps}kbps\nvia @%{bot_username}"
 share_button: "Share with friends"
-cover_failure_notice: "⚠️ Cover download failed %{attempts} times in a row; sent without cover"
+cover_failure_notice: "⚠️ Cover download failed (up to %{attempts} attempts). Audio sent without a cover."
 
 # --- start & help ---
 start_welcome: "👋 Welcome to the NetEase Cloud Music bot <b>@%{bot_username}</b>\n\nI can parse NetEase Cloud Music links, search music, and fetch lyrics.\n\n<b>Main features:</b>\n• Send a NetEase Cloud Music link directly to parse it\n• Search with <code>/search &lt;keyword&gt;</code>\n• Inline search in any chat with <code>@%{bot_username} &lt;keyword&gt;</code>\n• Fetch lyrics with <code>/lyric &lt;keyword or ID&gt;</code>\n\n<b>Open source:</b> <a href=\"https://github.com/Lemonawa/music163bot-rust\">Lemonawa/music163bot-rust</a>"
@@ -118,6 +118,7 @@ about_body: "🎵 Music163bot-Rust v%{version} (%{commit})\n\nNetEase Cloud Musi
 lang_select: "🌐 请选择语言 / Select language:"
 lang_set: "✅ Language set to %{lang}"
 lang_auto: "🔄 Automatic language detection restored"
+lang_save_failed: "❌ Could not save the language setting. Please try again later."
 lang_admin_only: "❌ This command is group-admin only"
 lang_admin_check_failed: "❌ Could not verify permissions, please try again later"
 lang_unknown: "❌ Invalid language code, available: %{locales}"

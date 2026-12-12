@@ -1,3 +1,9 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex;
+
 use super::replies::send_reply_text;
 use super::wiring::BotState;
 use crate::database::Database;
@@ -8,8 +14,6 @@ use crate::telegram::{
     ReplyParameters, ResponseResult,
 };
 use crate::telegram::{Chat, User};
-use dashmap::DashMap;
-use std::sync::Arc;
 
 pub(super) fn locales() -> &'static [&'static str] {
     crate::i18n::available_locales()
@@ -49,39 +53,91 @@ pub(super) async fn resolve_inline_language_for(state: &BotState, from: &User) -
     .0
 }
 
+const LANGUAGE_CACHE_SHARDS: usize = 64;
+const ENTRIES_PER_SHARD: usize = 4096 / LANGUAGE_CACHE_SHARDS;
+const LANGUAGE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Positive and negative lookups share a bounded cache. The lock also orders
+/// database reads and writes so an old lookup cannot overwrite a new setting.
+type LanguageEntries = HashMap<i64, (Instant, Option<String>)>;
+
+pub(super) struct ChatLanguageCache {
+    shards: [Mutex<LanguageEntries>; LANGUAGE_CACHE_SHARDS],
+}
+
+impl Default for ChatLanguageCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl ChatLanguageCache {
+    pub(super) fn entries(&self, key: i64) -> &Mutex<LanguageEntries> {
+        &self.shards[key.unsigned_abs() as usize % LANGUAGE_CACHE_SHARDS]
+    }
+}
+
+fn cache_override(entries: &mut LanguageEntries, key: i64, value: Option<String>) {
+    if entries.len() >= ENTRIES_PER_SHARD && !entries.contains_key(&key) {
+        entries.retain(|_, (at, _)| at.elapsed() < LANGUAGE_CACHE_TTL);
+        if entries.len() >= ENTRIES_PER_SHARD
+            && let Some(key) = entries.keys().next().copied()
+        {
+            entries.remove(&key);
+        }
+    }
+    entries.insert(key, (Instant::now(), value));
+}
+
 async fn cached_override(
     database: &Database,
-    chat_languages: &DashMap<i64, Option<String>>,
+    cache: &ChatLanguageCache,
     key: i64,
 ) -> Option<String> {
-    if let Some(entry) = chat_languages.get(&key) {
-        return entry.value().clone();
+    let mut entries = cache.entries(key).lock().await;
+    if let Some((at, value)) = entries.get(&key)
+        && at.elapsed() < LANGUAGE_CACHE_TTL
+    {
+        return value.clone();
     }
     match database.get_chat_language(key).await {
         Ok(value) => {
-            chat_languages.insert(key, value.clone());
+            cache_override(&mut entries, key, value.clone());
             value
         }
         Err(error) => {
+            // An unavailable database is not evidence that the chat uses Auto.
             tracing::warn!("Failed to read chat language: {}", error);
             None
         }
     }
 }
 
-async fn set_override(state: &BotState, chat_id: i64, locale: &str) {
-    state
-        .chat_languages
-        .insert(chat_id, Some(locale.to_string()));
-    if let Err(error) = state.database.set_chat_language(chat_id, locale).await {
-        tracing::warn!("Failed to persist chat language for {chat_id}: {}", error);
+/// Commands and keyboard callbacks must acknowledge only committed settings.
+async fn change_language(
+    state: &BotState,
+    chat_id: i64,
+    lang: &ChatLanguage,
+    locale: Option<&str>,
+) -> String {
+    let mut entries = state.chat_languages.entries(chat_id).lock().await;
+    let result = match locale {
+        Some(code) => state.database.set_chat_language(chat_id, code).await,
+        None => state.database.clear_chat_language(chat_id).await,
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            "Failed to persist chat language for {chat_id}: {}",
+            error.sanitized_chain()
+        );
+        return i18n::tr(lang, "lang_save_failed");
     }
-}
-
-async fn clear_override(state: &BotState, chat_id: i64) {
-    state.chat_languages.insert(chat_id, None);
-    if let Err(error) = state.database.clear_chat_language(chat_id).await {
-        tracing::warn!("Failed to clear chat language: {}", error);
+    cache_override(&mut entries, chat_id, locale.map(str::to_owned));
+    match locale {
+        Some(code) => i18n::tr_with(&ChatLanguage::new(code), "lang_set", "lang", &code),
+        None => i18n::tr(lang, "lang_auto"),
     }
 }
 
@@ -261,31 +317,14 @@ async fn apply_lang_argument(
     lang: &ChatLanguage,
     arg: &str,
 ) -> ResponseResult<()> {
-    match i18n::parse_lang_argument(arg) {
-        Ok(Some(locale)) => {
-            set_override(state, msg.chat.id.0, locale).await;
-            send_reply_text(
-                bot,
-                msg,
-                i18n::tr_with(&ChatLanguage::new(locale), "lang_set", "lang", &locale),
-            )
-            .await?;
-        }
-        Ok(None) => {
-            clear_override(state, msg.chat.id.0).await;
-            send_reply_text(bot, msg, i18n::tr(lang, "lang_auto")).await?;
-        }
+    let reply = match i18n::parse_lang_argument(arg) {
+        Ok(locale) => change_language(state, msg.chat.id.0, lang, locale).await,
         Err(()) => {
             let locales = locales().join(", ");
-            send_reply_text(
-                bot,
-                msg,
-                i18n::tr_with(lang, "lang_unknown", "locales", &locales),
-            )
-            .await?;
+            i18n::tr_with(lang, "lang_unknown", "locales", &locales)
         }
-    }
-    Ok(())
+    };
+    send_reply_text(bot, msg, reply).await
 }
 
 /// Handle `lang:set:<locale|auto>` callback buttons.
@@ -331,22 +370,98 @@ pub(super) async fn handle_lang_callback(
         }
     }
 
-    if action == "auto" {
-        clear_override(state, chat_msg.chat.id.0).await;
-        bot.answer_callback_query(query.id.clone())
-            .text(i18n::tr(&lang, "lang_auto"))
-            .await?;
-        return Ok(true);
-    }
-
-    set_override(state, chat_msg.chat.id.0, action).await;
+    let locale = (action != "auto").then_some(action);
+    let reply = change_language(state, chat_msg.chat.id.0, &lang, locale).await;
     bot.answer_callback_query(query.id.clone())
-        .text(i18n::tr_with(
-            &ChatLanguage::new(action),
-            "lang_set",
-            "lang",
-            &action,
-        ))
+        .text(reply)
         .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::tests::lang_ui::{test_bot_state, test_message};
+
+    #[tokio::test]
+    async fn a_cold_lookup_cannot_overwrite_a_concurrent_language_change() {
+        let state = test_bot_state("lang_race").await;
+        let msg = test_message(-789, "group");
+        let lang = ChatLanguage::new("zh");
+        // Queue both operations in order without relying on SQLite read timing.
+        let held = state.chat_languages.entries(-789).lock().await;
+        let mut lookup = Box::pin(resolve_chat_language_for(&state, &msg));
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        let mut write = Box::pin(change_language(&state, -789, &lang, Some("en")));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        drop(held);
+        let (previous, _) = tokio::join!(lookup, write);
+        assert_eq!(previous.code(), "zh");
+        assert_eq!(
+            state
+                .database
+                .get_chat_language(-789)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("en")
+        );
+        assert_eq!(resolve_chat_language_for(&state, &msg).await.code(), "en");
+    }
+
+    #[tokio::test]
+    async fn failed_language_writes_leave_the_committed_override_in_effect() {
+        let state = test_bot_state("lang_write_error").await;
+        let msg = test_message(-777, "group");
+        state.database.set_chat_language(-777, "en").await.unwrap();
+        let lang = resolve_chat_language_for(&state, &msg).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", state.config.database))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_set BEFORE INSERT ON chat_settings
+                BEGIN SELECT RAISE(ABORT, 'test abort'); END;
+             CREATE TRIGGER reject_clear BEFORE DELETE ON chat_settings
+                BEGIN SELECT RAISE(ABORT, 'test abort'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for locale in [Some("zh"), None] {
+            let reply = change_language(&state, -777, &lang, locale).await;
+            assert_eq!(reply, i18n::tr(&lang, "lang_save_failed"));
+            assert_eq!(
+                state
+                    .database
+                    .get_chat_language(-777)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("en")
+            );
+            assert_eq!(resolve_chat_language_for(&state, &msg).await.code(), "en");
+        }
+    }
+
+    #[tokio::test]
+    async fn positive_and_negative_language_entries_share_a_bounded_cache() {
+        let cache = ChatLanguageCache::default();
+        for key in 0..10000 {
+            let mut entries = cache.entries(key).lock().await;
+            cache_override(
+                &mut entries,
+                key,
+                if key % 2 == 0 {
+                    Some("en".into())
+                } else {
+                    None
+                },
+            );
+        }
+        let mut count = 0;
+        for shard in &cache.shards {
+            count += shard.lock().await.len();
+        }
+        assert_eq!(count, ENTRIES_PER_SHARD * LANGUAGE_CACHE_SHARDS);
+    }
 }

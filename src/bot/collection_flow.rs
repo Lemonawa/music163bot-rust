@@ -328,10 +328,9 @@ pub(super) async fn download_cover_assets(
                     {
                         Err(e) => {
                             tracing::warn!(
-                                "Failed to download album art for music_id {} after {} attempts: {}",
+                                "Failed to download album art for music_id {}: {}",
                                 song_id,
-                                crate::music_api::ALBUM_ART_DOWNLOAD_TOTAL_ATTEMPTS,
-                                e
+                                e.sanitized_chain()
                             );
                             (None, None, true)
                         }

@@ -21,7 +21,6 @@ pub(super) struct BotState {
     pub(super) inflight_downloads: Arc<InflightDownloads>,
     pub download_semaphore: Arc<tokio::sync::Semaphore>,
     pub upload_semaphore: Arc<tokio::sync::Semaphore>,
-    pub message_task_semaphore: Arc<tokio::sync::Semaphore>,
     pub maintenance_tx: tokio::sync::mpsc::Sender<MaintenanceSignal>,
     pub bot_username: String,
     pub upload_client_state: Arc<Mutex<UploadClientState>>,
@@ -30,9 +29,9 @@ pub(super) struct BotState {
     pub runtime_metrics: RuntimeMetrics,
     pub is_official_api: bool,
     pub clearallcache_confirms: Arc<DashMap<(i64, ChatId), std::time::Instant>>,
-    /// Per-chat Language Override cache (`chat_id` -> `Option<locale>`), backed by
+    /// Bounded, expiring positive/negative Language Override cache backed by
     /// the `chat_settings` table. See ADR-0001.
-    pub chat_languages: Arc<DashMap<i64, Option<String>>>,
+    pub chat_languages: Arc<super::lang_command::ChatLanguageCache>,
 }
 
 #[derive(Debug)]
