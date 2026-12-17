@@ -5,7 +5,7 @@ use super::replies::send_reply_text;
 use super::wiring::{BotState, PERF_STAGE_COVER_DOWNLOAD, PerfTraceContext};
 use crate::audio_buffer::ThumbnailBuffer;
 use crate::config::CoverMode;
-use crate::error::sanitized_error_chain;
+use crate::error::{BotError, sanitized_error_chain};
 use crate::i18n;
 use crate::telegram::TelegramBot as Bot;
 use crate::telegram::{Message, ResponseResult};
@@ -295,6 +295,27 @@ pub(super) async fn process_djradio_collection(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoverOutcome {
+    Ok,
+    TransientFailure,
+    TooLarge(usize),
+}
+
+impl CoverOutcome {
+    pub(super) fn should_remove_song_cache(self) -> bool {
+        matches!(self, Self::TransientFailure)
+    }
+
+    pub(super) fn user_notice(self, lang: &crate::i18n::ChatLanguage) -> Option<String> {
+        match self {
+            Self::Ok => None,
+            Self::TransientFailure => Some(cover_download_failure_notice(lang)),
+            Self::TooLarge(limit) => Some(cover_too_large_notice(lang, limit)),
+        }
+    }
+}
+
 pub(super) async fn download_cover_assets(
     state: &Arc<BotState>,
     song_detail: &crate::music_api::SongDetail,
@@ -303,14 +324,14 @@ pub(super) async fn download_cover_assets(
     download_cover: bool,
     download_thumbnail: bool,
     perf_ctx: &PerfTraceContext,
-) -> (Option<Bytes>, Option<ThumbnailBuffer>, bool) {
+) -> (Option<Bytes>, Option<ThumbnailBuffer>, CoverOutcome) {
     let cover_download_start = std::time::Instant::now();
     let result = if let Some(ref al) = song_detail.al {
         tracing::debug!("Album info found: id={}, name={}", al.id, al.name);
         if let Some(ref pic_url) = al.pic_url {
             if pic_url.is_empty() {
                 tracing::warn!("Album art URL is empty for music_id {}", song_id);
-                (None, None, false)
+                (None, None, CoverOutcome::Ok)
             } else {
                 tracing::debug!(
                     "Starting album art download for music_id {} (mode: {:?}), pic_url: {}",
@@ -326,13 +347,21 @@ pub(super) async fn download_cover_assets(
                         .download_album_art_data(pic_url, resize)
                         .await
                     {
+                        Err(BotError::AlbumArtTooLarge(limit)) => {
+                            tracing::warn!(
+                                "Album art for music_id {} exceeds {} byte limit; skipping cover",
+                                song_id,
+                                limit
+                            );
+                            (None, None, CoverOutcome::TooLarge(limit))
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "Failed to download album art for music_id {}: {}",
                                 song_id,
                                 e.sanitized_chain()
                             );
-                            (None, None, true)
+                            (None, None, CoverOutcome::TransientFailure)
                         }
                         Ok(data) => {
                             tracing::debug!(
@@ -382,20 +411,20 @@ pub(super) async fn download_cover_assets(
                             };
 
                             let embed_data = Bytes::from(data);
-                            (Some(embed_data), thumbnail_buffer, false)
+                            (Some(embed_data), thumbnail_buffer, CoverOutcome::Ok)
                         }
                     }
                 } else {
-                    (None, None, false)
+                    (None, None, CoverOutcome::Ok)
                 }
             }
         } else {
             tracing::warn!("No pic_url found in album for music_id {}", song_id);
-            (None, None, false)
+            (None, None, CoverOutcome::Ok)
         }
     } else {
         tracing::warn!("No album info found for music_id {}", song_id);
-        (None, None, false)
+        (None, None, CoverOutcome::Ok)
     };
     perf_ctx.log_stage(PERF_STAGE_COVER_DOWNLOAD, cover_download_start.elapsed());
     result
@@ -408,6 +437,14 @@ pub(super) fn cover_download_failure_notice(lang: &crate::i18n::ChatLanguage) ->
         "attempts",
         &crate::music_api::ALBUM_ART_DOWNLOAD_TOTAL_ATTEMPTS,
     )
+}
+
+pub(super) fn cover_too_large_notice(
+    lang: &crate::i18n::ChatLanguage,
+    limit_bytes: usize,
+) -> String {
+    let limit_mb = limit_bytes.div_ceil(1024 * 1024);
+    i18n::tr_with(lang, "cover_too_large_notice", "limit_mb", &limit_mb)
 }
 
 /// Drop repeat tracks from a radio listing, keeping first-seen order.
@@ -426,7 +463,7 @@ fn dedupe_programs(
 
 #[cfg(test)]
 mod tests {
-    use super::dedupe_programs;
+    use super::{CoverOutcome, dedupe_programs};
 
     fn program(program_id: u64, main_track_id: u64) -> crate::music_api::ProgramMainTrack {
         crate::music_api::ProgramMainTrack {
@@ -456,5 +493,36 @@ mod tests {
     fn dedupe_programs_keeps_all_when_distinct() {
         let programs = vec![program(1, 10), program(2, 20)];
         assert_eq!(dedupe_programs(programs).len(), 2);
+    }
+
+    #[test]
+    fn cover_outcome_only_removes_song_cache_on_transient_failure() {
+        assert!(!CoverOutcome::Ok.should_remove_song_cache());
+        assert!(!CoverOutcome::TooLarge(10 * 1024 * 1024).should_remove_song_cache());
+        assert!(CoverOutcome::TransientFailure.should_remove_song_cache());
+    }
+
+    #[test]
+    fn cover_outcome_formats_localized_notices() {
+        let zh = crate::i18n::default_lang_zh();
+        let en = crate::i18n::ChatLanguage::new("en");
+
+        assert!(CoverOutcome::Ok.user_notice(&zh).is_none());
+        assert!(CoverOutcome::Ok.user_notice(&en).is_none());
+
+        assert!(CoverOutcome::TransientFailure.user_notice(&zh).is_some());
+        assert!(CoverOutcome::TransientFailure.user_notice(&en).is_some());
+
+        let zh_too_large = CoverOutcome::TooLarge(10 * 1024 * 1024)
+            .user_notice(&zh)
+            .expect("zh notice");
+        assert!(zh_too_large.contains("10"));
+        assert!(zh_too_large.contains("无封面"));
+
+        let en_too_large = CoverOutcome::TooLarge(10 * 1024 * 1024)
+            .user_notice(&en)
+            .expect("en notice");
+        assert!(en_too_large.contains("10"));
+        assert!(en_too_large.contains("cover"));
     }
 }

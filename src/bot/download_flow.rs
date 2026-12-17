@@ -1,4 +1,4 @@
-use super::collection_flow::{cover_download_failure_notice, download_cover_assets};
+use super::collection_flow::{CoverOutcome, download_cover_assets};
 use super::core_flow::rate_limit_retry_delay_secs;
 use super::maintenance::collect_maintenance_signals;
 use super::music_ui::create_music_keyboard_for_target;
@@ -125,7 +125,7 @@ pub(super) async fn download_and_send_music(p: &DownloadAndSendParams<'_>) -> Re
 
     let audio_future = download_audio(ctx.state, &p.song_url.url, &filename, ctx.perf_ctx);
 
-    let (downloaded_result, (cover_artwork_data, mut thumbnail_buffer, cover_download_failed)) =
+    let (downloaded_result, (cover_artwork_data, mut thumbnail_buffer, cover_outcome)) =
         tokio::join!(audio_future, artwork_future);
     let (audio_buffer, downloaded) = match downloaded_result {
         Ok(res) => res,
@@ -135,11 +135,17 @@ pub(super) async fn download_and_send_music(p: &DownloadAndSendParams<'_>) -> Re
         }
     };
 
-    if cover_download_failed {
-        tracing::warn!(
+    match cover_outcome {
+        CoverOutcome::TransientFailure => tracing::warn!(
             "Cover fetch failed for music_id {}. Audio will be sent without cover and cache will be removed",
             song_id
-        );
+        ),
+        CoverOutcome::TooLarge(limit) => tracing::warn!(
+            "Cover for music_id {} exceeds {} byte limit. Audio will be sent without cover and cached",
+            song_id,
+            limit
+        ),
+        CoverOutcome::Ok => {}
     }
 
     if let Some(err_msg) = validate_downloaded_audio(&ctx.lang, downloaded) {
@@ -167,7 +173,7 @@ pub(super) async fn download_and_send_music(p: &DownloadAndSendParams<'_>) -> Re
             api_bitrate: p.song_url.br,
             link_target: p.link_target,
             pre_upload_path_start: p.pre_upload_path_start,
-            cover_download_failed,
+            cover_outcome,
         },
     )
     .await
@@ -189,7 +195,7 @@ struct TagAndUploadParams<'a> {
     api_bitrate: u64,
     link_target: MusicLinkTarget,
     pre_upload_path_start: std::time::Instant,
-    cover_download_failed: bool,
+    cover_outcome: CoverOutcome,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -288,20 +294,19 @@ async fn process_tag_and_upload(ctx: &DownloadCtx<'_>, p: TagAndUploadParams<'_>
         ctx.state,
         &song_info,
         p.song_id,
-        p.cover_download_failed,
+        p.cover_outcome.should_remove_song_cache(),
         ctx.perf_ctx,
     )
     .await?;
 
-    if p.cover_download_failed {
-        let notice = cover_download_failure_notice(&ctx.lang);
-        if let Err(e) = send_reply_text(ctx.bot, ctx.msg, notice).await {
-            tracing::warn!(
-                "Failed to send cover fallback notice for music_id {}: {}",
-                p.song_id,
-                sanitized_error_chain(&e)
-            );
-        }
+    if let Some(notice) = p.cover_outcome.user_notice(&ctx.lang)
+        && let Err(e) = send_reply_text(ctx.bot, ctx.msg, notice).await
+    {
+        tracing::warn!(
+            "Failed to send cover fallback notice for music_id {}: {}",
+            p.song_id,
+            sanitized_error_chain(&e)
+        );
     }
 
     delete_status_message_resilient(ctx.bot, ctx.msg.chat.id, ctx.status_msg.id).await;
@@ -629,7 +634,7 @@ async fn download_audio(
     let downloaded = if audio_buffer.is_disk() {
         let chunk_bytes = state.config.download_chunk_bytes();
         let stream = stream.map_err(std::io::Error::other);
-        let reader = tokio::io::BufReader::with_capacity(chunk_bytes, StreamReader::new(stream));
+        let reader = StreamReader::new(stream);
         let file = audio_buffer
             .disk_file_mut()
             .ok_or_else(|| anyhow::anyhow!("Disk buffer missing file handle"))?;
@@ -978,7 +983,7 @@ mod tests {
                     api_bitrate: 128000,
                     link_target: MusicLinkTarget::Song(71),
                     pre_upload_path_start: std::time::Instant::now(),
-                    cover_download_failed: false,
+                    cover_outcome: CoverOutcome::Ok,
                 },
             )
             .await

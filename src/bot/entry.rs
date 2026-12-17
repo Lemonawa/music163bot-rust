@@ -52,9 +52,13 @@ pub(super) fn sample_resource_snapshot() -> ResourceSnapshot {
     let mut guard = lock_unpoisoned(&STATUS_RESOURCE_CACHE);
     let (system, last_refresh, snapshot) = &mut *guard;
     if last_refresh.elapsed() >= STATUS_RESOURCE_REFRESH_INTERVAL {
-        if let Some(sys) = system.as_mut() {
-            *snapshot = refresh_resource_snapshot(sys);
+        if system.is_none() {
+            *system = System::new().ok();
         }
+        *snapshot = system
+            .as_mut()
+            .map(refresh_resource_snapshot)
+            .unwrap_or_default();
         *last_refresh = Instant::now();
     }
     *snapshot
@@ -283,6 +287,11 @@ async fn spawn_update(tasks: &mut JoinSet<()>, bot: &Bot, update: Update, state:
             .is_none_or(|text| !should_spawn_message_task(text))
     {
         return;
+    }
+    while let Some(result) = tasks.try_join_next() {
+        if let Err(error) = result {
+            tracing::warn!("Update task failed: {error}");
+        }
     }
     // Keep waiting updates in the current polling batch, including callbacks and inline queries.
     if tasks.len() >= state.config.message_task_limit()
@@ -572,5 +581,20 @@ mod tests {
         let stalled = tasks.spawn(std::future::pending());
         drain_updates(tasks, Duration::ZERO).await;
         assert!(stalled.is_finished());
+    }
+
+    #[tokio::test]
+    async fn spawn_update_reaps_finished_tasks_before_hitting_limit() {
+        let state = crate::bot::tests::lang_ui::test_bot_state("reap").await;
+        let bot = Bot::new("unused");
+        let mut tasks = JoinSet::new();
+        let finished = tasks.spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let update = serde_json::from_value(serde_json::json!({"update_id": 10})).unwrap();
+        spawn_update(&mut tasks, &bot, update, &state).await;
+        assert_eq!(tasks.len(), 1);
+        tasks.shutdown().await;
     }
 }

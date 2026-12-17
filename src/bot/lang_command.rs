@@ -109,7 +109,7 @@ async fn cached_override(
         }
         Err(error) => {
             // An unavailable database is not evidence that the chat uses Auto.
-            tracing::warn!("Failed to read chat language: {}", error);
+            tracing::warn!("Failed to read chat language: {}", error.sanitized_chain());
             None
         }
     }
